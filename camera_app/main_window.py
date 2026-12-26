@@ -1,6 +1,7 @@
 """Главное окно приложения «IP-камера — просмотр и запись»."""
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
@@ -27,14 +28,22 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from .config import (
+    DEFAULT_RECORD_MODE,
+    DEFAULT_VIDEO_CODEC,
+    DEFAULT_VIDEO_QUALITY,
     MAX_DURATION_MIN,
+    MAX_MOTION_HOLD_SEC,
+    MAX_MOTION_SENSITIVITY,
     MIN_DURATION_MIN,
+    MIN_MOTION_HOLD_SEC,
+    MIN_MOTION_SENSITIVITY,
     AppConfig,
     default_video_dir,
     find_ffmpeg,
@@ -43,6 +52,7 @@ from .config import (
     save_config,
 )
 from .detector import DetectWorker
+from .motion import MotionDetector, area_threshold_percent, clamp_sensitivity
 from .preview import PreviewWorker
 from .recorder import Recorder
 from .rtsp import Candidate, build_xiongmai_url, candidate_urls, mask_url
@@ -105,7 +115,23 @@ class MainWindow(QMainWindow):
         self._fullscreen = False
         self._was_maximized = False
 
+        # Детектор движения и автозапись по движению.
+        self._detector = MotionDetector(self.cfg.motion_sensitivity)
+        self._motion_active = False
+        self._motion_fraction = 0.0
+        self._motion_session = False      # текущая запись запущена автоматически по движению
+        self._motion_deadline = 0.0       # когда остановить запись по движению (time.monotonic)
+        self._motion_retry_after = 0.0    # пауза перед следующей попыткой автозапуска
+        self._motion_status_text = ""
+        self._loading_config = False
+
         self.recorder = Recorder(self.ffmpeg, self)
+
+        # Следит за паузой после последнего движения и останавливает запись по движению.
+        self._motion_timer = QTimer(self)
+        self._motion_timer.setInterval(200)
+        self._motion_timer.timeout.connect(self._on_motion_tick)
+        self._motion_timer.start()
 
         self.setWindowTitle("IP-камера — просмотр и запись")
         icon_path = resource_path("assets/icon.ico")
@@ -329,6 +355,89 @@ class MainWindow(QMainWindow):
         dur_row.addLayout(free_box)
         layout.addLayout(dur_row)
 
+        # --- Видеокодек и качество перекодирования -------------------------
+        self.codec_combo = QComboBox()
+        self.codec_combo.addItem("Без перекодирования", "copy")
+        self.codec_combo.addItem("H.264", "h264")
+        self.codec_combo.addItem("H.265 (HEVC)", "h265")
+        self.codec_combo.setToolTip(
+            "Видеокодек для записи:\n"
+            "• Без перекодирования — видео как отдаёт камера (~6,7 МБ/мин), без нагрузки на процессор;\n"
+            "• H.264 — перекодирование: файлы меньше в 2–3 раза, открываются в любом плеере;\n"
+            "• H.265 (HEVC) — минимальный размер (в 3–4 раза меньше), нужен HEVC-кодек в Windows."
+        )
+        self.quality_combo = QComboBox()
+        self.quality_combo.addItem("Высокое", "high")
+        self.quality_combo.addItem("Среднее", "medium")
+        self.quality_combo.addItem("Низкое", "low")
+        self.quality_combo.setToolTip(
+            "Качество перекодированного видео: чем ниже, тем меньше файл.\n"
+            "Ориентировочно для 1280×720 (Высокое / Среднее / Низкое):\n"
+            "• H.264 — 3,9 / 2,4 / 1,3 МБ/мин;\n"
+            "• H.265 — 2,9 / 1,7 / 1,0 МБ/мин.\n"
+            "Для «Без перекодирования» не используется."
+        )
+        codec_row = QHBoxLayout()
+        codec_row.setSpacing(8)
+        codec_row.addWidget(_field("Видеокодек", self.codec_combo), 3)
+        codec_row.addWidget(_field("Качество", self.quality_combo), 2)
+        layout.addLayout(codec_row)
+
+        # --- Режим записи и детектор движения ------------------------------
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Непрерывно", "continuous")
+        self.mode_combo.addItem("По движению", "motion")
+        self.mode_combo.setToolTip(
+            "Режим записи:\n"
+            "• Непрерывно — запись идёт от кнопки «Начать запись» до остановки;\n"
+            "• По движению — программа сама начинает запись при движении в кадре\n"
+            "и останавливает её, когда движение прекратилось."
+        )
+        self.hold_spin = QSpinBox()
+        self.hold_spin.setRange(MIN_MOTION_HOLD_SEC, MAX_MOTION_HOLD_SEC)
+        self.hold_spin.setSuffix(" с")
+        self.hold_spin.setFixedWidth(112)
+        self.hold_spin.setToolTip(
+            "Сколько секунд продолжать запись после последнего движения.\n"
+            "Если движение возобновится, запись продлится ещё на это время."
+        )
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        mode_row.addWidget(_field("Режим записи", self.mode_combo), 3)
+        mode_row.addWidget(_field("После движения", self.hold_spin), 2)
+        layout.addLayout(mode_row)
+
+        self.sensitivity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.sensitivity_slider.setRange(MIN_MOTION_SENSITIVITY, MAX_MOTION_SENSITIVITY)
+        self.sensitivity_slider.setSingleStep(1)
+        self.sensitivity_slider.setPageStep(10)
+        self.sensitivity_slider.setToolTip("Чувствительность детектора движения")
+        self.sensitivity_value_label = QLabel("50")
+        self.sensitivity_value_label.setObjectName("muted")
+        self.sensitivity_value_label.setFixedWidth(30)
+        self.sensitivity_value_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        sens_title = QLabel("Чувствительность детектора движения")
+        sens_title.setObjectName("fieldLabel")
+        sens_head = QHBoxLayout()
+        sens_head.setContentsMargins(0, 0, 0, 0)
+        sens_head.addWidget(sens_title)
+        sens_head.addStretch(1)
+        sens_head.addWidget(self.sensitivity_value_label)
+        sens_box = QWidget()
+        sens_layout = QVBoxLayout(sens_box)
+        sens_layout.setContentsMargins(0, 0, 0, 0)
+        sens_layout.setSpacing(2)
+        sens_layout.addLayout(sens_head)
+        sens_layout.addWidget(self.sensitivity_slider)
+        layout.addWidget(sens_box)
+
+        self.motion_status_label = QLabel("Движение: —")
+        self.motion_status_label.setObjectName("muted")
+        self.motion_status_label.setWordWrap(True)
+        layout.addWidget(self.motion_status_label)
+
         self.record_btn = QPushButton("●  Начать запись")
         self.record_btn.setObjectName("record")
         self.record_btn.setProperty("recording", False)
@@ -427,6 +536,11 @@ class MainWindow(QMainWindow):
         self.manual_check.toggled.connect(self._on_manual_toggled)
         self.duration_spin.valueChanged.connect(self._on_duration_changed)
         self.folder_edit.textChanged.connect(self._update_free_space)
+        self.codec_combo.currentIndexChanged.connect(self._on_codec_changed)
+        self.quality_combo.currentIndexChanged.connect(self._on_quality_changed)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        self.hold_spin.valueChanged.connect(self._on_hold_changed)
+        self.sensitivity_slider.valueChanged.connect(self._on_sensitivity_changed)
 
         self.recorder.process_started.connect(self._on_rec_process_started)
         self.recorder.progress.connect(self._on_rec_progress)
@@ -459,6 +573,19 @@ class MainWindow(QMainWindow):
         else:
             self.manual_check.setChecked(False)
             self._refresh_url_display()
+
+        self._loading_config = True
+        try:
+            self._set_combo_value(self.codec_combo, cfg.video_codec)
+            self._set_combo_value(self.quality_combo, cfg.video_quality)
+            self._set_combo_value(self.mode_combo, cfg.record_mode)
+            self.hold_spin.setValue(int(cfg.motion_hold_sec))
+            self.sensitivity_slider.setValue(clamp_sensitivity(cfg.motion_sensitivity))
+        finally:
+            self._loading_config = False
+        self._on_sensitivity_changed(self.sensitivity_slider.value())
+        self._update_record_settings_enabled()
+        self._update_motion_status()
         self._update_free_space()
         self._on_duration_changed(self.duration_spin.value())
 
@@ -475,7 +602,34 @@ class MainWindow(QMainWindow):
         cfg.url = self.url_edit.text().strip() if cfg.manual_url else ""
         cfg.folder = self.folder_edit.text().strip() or default_video_dir()
         cfg.duration_min = int(self.duration_spin.value())
+        cfg.video_codec = self._codec_value()
+        cfg.video_quality = self._quality_value()
+        cfg.record_mode = self._mode_value()
+        cfg.motion_sensitivity = int(self.sensitivity_slider.value())
+        cfg.motion_hold_sec = int(self.hold_spin.value())
         save_config(cfg, self._config_path)
+
+    @staticmethod
+    def _combo_value(combo: QComboBox, default: str) -> str:
+        data = combo.currentData()
+        return str(data) if data is not None else default
+
+    @staticmethod
+    def _set_combo_value(combo: QComboBox, value: str) -> None:
+        index = combo.findData(value)
+        combo.setCurrentIndex(index if index >= 0 else 0)
+
+    def _codec_value(self) -> str:
+        return self._combo_value(self.codec_combo, DEFAULT_VIDEO_CODEC)
+
+    def _quality_value(self) -> str:
+        return self._combo_value(self.quality_combo, DEFAULT_VIDEO_QUALITY)
+
+    def _mode_value(self) -> str:
+        return self._combo_value(self.mode_combo, DEFAULT_RECORD_MODE)
+
+    def _is_motion_mode(self) -> bool:
+        return self._mode_value() == "motion"
 
     # =====================================================================
     # Поля подключения и URL
@@ -620,6 +774,7 @@ class MainWindow(QMainWindow):
         self.video.set_image(None)
         self.video.set_live(False)
         self.video.set_overlay("")
+        self._reset_motion_state()
         self.video.set_recording(recording, self.recorder.elapsed if recording else None)
         if error:
             if recording:
@@ -699,10 +854,12 @@ class MainWindow(QMainWindow):
         self._log(f"Подключение: {mask_url(url)}")
         self._apply_connecting_ui()
 
-        worker = PreviewWorker(url, self)
+        self._detector.reset()
+        worker = PreviewWorker(url, self, detector=self._detector)
         worker.frame_ready.connect(self._on_frame)
         worker.opened.connect(self._on_preview_opened)
         worker.info.connect(self._on_preview_info)
+        worker.motion.connect(self._on_motion)
         worker.problem.connect(self._on_preview_problem)
         worker.state_changed.connect(self._on_preview_state)
         self._preview = worker
@@ -746,8 +903,9 @@ class MainWindow(QMainWindow):
         self.info_label.setText(f"{width} × {height}")
         self._log(f"Поток открыт: {width}×{height}")
         if self._rec_ui_state == "idle":
-            self._set_record_button(False, "●  Начать запись", True, "")
-            self._set_badge("live", "В ЭФИРЕ")
+            self._set_record_button(False, "●  Начать запись", True, self._idle_record_tooltip())
+            self._refresh_live_badge()
+        self._update_motion_status()
 
     def _on_preview_info(self, width: int, height: int, fps: float) -> None:
         if self.sender() is not self._preview or self._preview_state != "live":
@@ -767,6 +925,7 @@ class MainWindow(QMainWindow):
             return
         if state == "reconnecting":
             self._preview_state = "reconnecting"
+            self._reset_motion_state()
             self.video.set_live(False)
             self.video.set_overlay("reconnecting")
             self.info_label.setText("Переподключение…")
@@ -881,24 +1040,30 @@ class MainWindow(QMainWindow):
         elif self._rec_ui_state == "idle":
             self._start_recording()
 
-    def _start_recording(self) -> None:
+    def _start_recording(self, auto: bool = False) -> bool:
+        """Запустить сессию записи. auto=True — автозапуск детектором движения.
+
+        Возвращает False, если запись не запущена из-за настроек/папки/диска,
+        и True, если сессия Recorder была запущена (даже если ffmpeg не стартовал —
+        тогда Recorder сам пришлёт finished с ошибкой).
+        """
         if self._rec_ui_state != "idle" or self._preview_state != "live":
-            return
+            return False
         folder_text = self.folder_edit.text().strip()
         if not folder_text:
             self._set_rec_status("Укажите папку для сохранения видео", "error")
             self._log("Запись не запущена: не указана папка для сохранения.")
-            return
+            return False
         folder = Path(folder_text)
         try:
             folder.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             self._set_rec_status(f"Не удалось создать папку: {exc}", "error")
             self._log(f"Запись не запущена: не удалось создать папку {folder} ({exc}).")
-            return
+            return False
         if not folder.is_dir():
             self._set_rec_status("Указанный путь не является папкой", "error")
-            return
+            return False
 
         duration_min = int(self.duration_spin.value())
         duration_sec = duration_min * 60
@@ -913,7 +1078,16 @@ class MainWindow(QMainWindow):
                 "error",
             )
             self._log("Запись не запущена: недостаточно свободного места на диске.")
-            return
+            return False
+
+        codec = self._codec_value()
+        quality = self._quality_value()
+        hold_sec = float(self.hold_spin.value())
+        if codec == "copy":
+            codec_text = "без перекодирования (видео как с камеры)"
+        else:
+            name = "H.264" if codec == "h264" else "H.265 (HEVC)"
+            codec_text = f"{name}, качество «{self.quality_combo.currentText().lower()}»"
 
         prefix = make_segment_prefix(folder, self._host() or "camera")
         first_path = Path(f"{prefix}_001.mp4")
@@ -926,11 +1100,11 @@ class MainWindow(QMainWindow):
         self._auto_stop_reason = ""
         self._last_space_check = time.monotonic()
         self._last_problem = ""
+        self._motion_session = bool(auto)
+        self._motion_deadline = time.monotonic() + hold_sec if auto else 0.0
 
         # Блокируем изменение параметров на время записи
-        self.folder_edit.setEnabled(False)
-        self.browse_btn.setEnabled(False)
-        self.duration_spin.setEnabled(False)
+        self._update_record_settings_enabled(False)
         self._set_connection_fields_enabled(False)
         self.connect_btn.setEnabled(False)
         self.detect_btn.setEnabled(False)
@@ -947,24 +1121,49 @@ class MainWindow(QMainWindow):
         self.video.set_recording(True, 0.0)
         self._set_badge("recording", "● ЗАПИСЬ")
         self._set_rec_status(f"Запуск записи: {first_path.name}", "info")
-        self._log(
-            f"Запуск записи: отрывки по {duration_min} мин в папку {folder}. "
-            "Запись идёт непрерывно до нажатия «Остановить запись»."
-        )
+        if auto:
+            self._log(
+                f"Движение обнаружено — автоматический запуск записи: отрывки по {duration_min} мин, "
+                f"{codec_text}, пауза после движения {int(hold_sec)} с, папка {folder}."
+            )
+        else:
+            self._log(
+                f"Запуск записи: отрывки по {duration_min} мин, {codec_text}, папка {folder}. "
+                "Запись идёт до нажатия «Остановить запись»."
+            )
 
-        started = self.recorder.start(url, prefix, duration_sec)
+        started = self.recorder.start(url, prefix, duration_sec, codec=codec, quality=quality)
         if not started:
             # Recorder уже отправил сигнал finished с ошибкой — UI вернётся в исходное состояние.
             self._log("Не удалось запустить запись.")
+        self._update_motion_status()
+        return True
 
-    def _stop_recording(self) -> None:
+    def _stop_recording(self, auto: bool = False) -> None:
         if self._rec_ui_state not in ("starting", "recording", "reconnecting"):
             return
+        if not auto:
+            # Ручная остановка: не даём автозапуску по движению сразу начать новую запись.
+            self._motion_retry_after = time.monotonic() + max(float(self.hold_spin.value()), 5.0)
         self._log("Остановка записи…")
         self._rec_ui_state = "stopping"
         self._set_record_button(True, "Остановка…", False, "")
         self._set_rec_status("Остановка записи и сохранение текущего отрывка…", "info")
         self.recorder.stop()
+
+    def _recording_status_text(self, name: str) -> str:
+        count = len(self._saved_segments)
+        if self._motion_session:
+            return (
+                f"Сохранено отрывков: {count} · запись по движению: {name}"
+                if count
+                else f"Запись по движению: {name}"
+            )
+        return (
+            f"Сохранено отрывков: {count} · идёт запись: {name}"
+            if count
+            else f"Идёт запись: {name}"
+        )
 
     def _on_rec_process_started(self, path: str) -> None:
         if self._rec_ui_state not in ("starting", "recording", "reconnecting"):
@@ -982,16 +1181,17 @@ class MainWindow(QMainWindow):
             return
         if self._rec_ui_state in ("starting", "reconnecting"):
             self._rec_ui_state = "recording"
-            name = Path(self.recorder.current_path).name if self.recorder.current_path else "…"
-            if self._saved_segments:
-                self._set_rec_status(
-                    f"Сохранено отрывков: {len(self._saved_segments)} · идёт запись: {name}", "info"
+            if self._motion_session:
+                # Пауза после движения отсчитывается от реального начала записи,
+                # а не от запуска ffmpeg: подключение к камере занимает 2–3 с.
+                self._motion_deadline = max(
+                    self._motion_deadline, time.monotonic() + float(self.hold_spin.value())
                 )
-            else:
-                self._set_rec_status(f"Идёт запись: {name}", "info")
+            name = Path(self.recorder.current_path).name if self.recorder.current_path else "…"
+            self._set_rec_status(self._recording_status_text(name), "info")
             if not self._recording_logged:
                 self._recording_logged = True
-                self._log("Идёт запись видео.")
+                self._log("Идёт запись по движению." if self._motion_session else "Идёт запись видео.")
         ratio = max(0.0, min(1.0, segment_elapsed / segment_sec)) if segment_sec > 0 else 0.0
         self.progress_bar.setValue(int(ratio * 1000))
         remaining = max(0, int(round(segment_sec - segment_elapsed)))
@@ -1016,7 +1216,7 @@ class MainWindow(QMainWindow):
         if free < MIN_FREE_DISK_BYTES:
             self._auto_stop_reason = f"мало места на диске (свободно {format_size(free)}) — запись остановлена"
             self._log("Запись остановлена автоматически: " + self._auto_stop_reason)
-            self._stop_recording()
+            self._stop_recording(auto=True)
 
     def _on_rec_segment_saved(self, info: dict) -> None:
         path = Path(str(info.get("path") or ""))
@@ -1030,18 +1230,19 @@ class MainWindow(QMainWindow):
         if self._rec_ui_state in ("starting", "recording", "reconnecting"):
             current = self.recorder.current_path
             name = Path(current).name if current else "…"
-            self._set_rec_status(
-                f"Сохранено отрывков: {len(self._saved_segments)} · идёт запись: {name}", "info"
-            )
+            self._set_rec_status(self._recording_status_text(name), "info")
 
     def _on_rec_finished(self, info: dict) -> None:
         self._rec_ui_state = "idle"
         self._recording_path = None
         self._record_folder = None
+        self._motion_session = False
+        self._motion_deadline = 0.0
+        if not info.get("ok"):
+            # Не запускаем автозапись по движению повторно каждые полсекунды после ошибки.
+            self._motion_retry_after = time.monotonic() + 5.0
 
-        self.folder_edit.setEnabled(True)
-        self.browse_btn.setEnabled(True)
-        self.duration_spin.setEnabled(True)
+        self._update_record_settings_enabled(True)
         self.video.set_recording(False)
 
         preview_active = self._preview is not None
@@ -1049,14 +1250,15 @@ class MainWindow(QMainWindow):
             self._set_connection_fields_enabled(False)
             self.connect_btn.setEnabled(True)
             self.detect_btn.setEnabled(False)
+            live = self._preview_state == "live"
             self._set_record_button(
                 False,
                 "●  Начать запись",
-                self._preview_state == "live",
-                "" if self._preview_state == "live" else "Нет связи с камерой",
+                live,
+                self._idle_record_tooltip("" if live else "Нет связи с камерой"),
             )
-            if self._preview_state == "live":
-                self._set_badge("live", "В ЭФИРЕ")
+            if live:
+                self._refresh_live_badge()
             else:
                 self._set_badge("error", "НЕТ СВЯЗИ")
         else:
@@ -1098,6 +1300,7 @@ class MainWindow(QMainWindow):
             self._log(message)
             self.open_folder_btn.setEnabled(bool(self._last_saved_path and self._last_saved_path.exists()))
         self._auto_stop_reason = ""
+        self._update_motion_status()
 
     def _on_duration_changed(self, value: int) -> None:
         self._duration_sec = int(value) * 60
@@ -1105,6 +1308,196 @@ class MainWindow(QMainWindow):
             self.progress_bar.setValue(0)
             self.elapsed_label.setText("Прошло: 00:00")
             self.remaining_label.setText("Отрывки по " + format_hms(self._duration_sec))
+
+    # =====================================================================
+    # Кодек, режим записи и детектор движения
+    # =====================================================================
+    def _update_record_settings_enabled(self, enabled: bool | None = None) -> None:
+        """Поля настроек записи активны только вне записи; качество — только при перекодировании."""
+        if enabled is None:
+            enabled = self._rec_ui_state == "idle"
+        self.folder_edit.setEnabled(enabled)
+        self.browse_btn.setEnabled(enabled)
+        self.duration_spin.setEnabled(enabled)
+        self.codec_combo.setEnabled(enabled)
+        self.quality_combo.setEnabled(enabled and self._codec_value() != "copy")
+        self.mode_combo.setEnabled(enabled)
+        self.hold_spin.setEnabled(enabled and self._is_motion_mode())
+        self.sensitivity_slider.setEnabled(enabled)
+
+    def _idle_record_tooltip(self, disabled_reason: str = "") -> str:
+        if disabled_reason:
+            return disabled_reason
+        if self._is_motion_mode():
+            return (
+                "Запись начнётся автоматически при движении в кадре.\n"
+                "Нажмите, чтобы начать запись вручную (она пойдёт до нажатия «Остановить запись»)."
+            )
+        return ""
+
+    def _on_codec_changed(self, *_args) -> None:
+        self._update_record_settings_enabled()
+        if self._loading_config:
+            return
+        codec = self._codec_value()
+        if codec == "copy":
+            self._log("Видеокодек: без перекодирования (видео как с камеры).")
+        else:
+            name = "H.264" if codec == "h264" else "H.265 (HEVC)"
+            self._log(
+                f"Видеокодек: {name}, качество «{self.quality_combo.currentText().lower()}» "
+                "(запись с перекодированием)."
+            )
+
+    def _on_quality_changed(self, *_args) -> None:
+        if self._loading_config:
+            return
+        codec = self._codec_value()
+        if codec == "copy":
+            return
+        name = "H.264" if codec == "h264" else "H.265 (HEVC)"
+        self._log(f"Качество перекодирования: {name}, «{self.quality_combo.currentText().lower()}».")
+
+    def _on_mode_changed(self, *_args) -> None:
+        self._update_record_settings_enabled()
+        if self._loading_config:
+            return
+        motion = self._is_motion_mode()
+        if motion:
+            self._log(
+                f"Режим записи: по движению (пауза после движения {self.hold_spin.value()} с, "
+                f"чувствительность {self.sensitivity_slider.value()})."
+            )
+        else:
+            self._log("Режим записи: непрерывный.")
+        if self._rec_ui_state == "idle" and self._preview is not None and self._preview_state == "live":
+            self.record_btn.setToolTip(self._idle_record_tooltip())
+        self._refresh_live_badge()
+        self._update_motion_status()
+        if motion and self._motion_active and self._preview_state == "live" and self._rec_ui_state == "idle":
+            self._motion_trigger(time.monotonic())
+
+    def _on_hold_changed(self, value: int) -> None:
+        if not self._loading_config and self._is_motion_mode():
+            self._log(f"Пауза после движения: {int(value)} с.")
+        self._update_motion_status()
+
+    def _on_sensitivity_changed(self, value: int) -> None:
+        value = clamp_sensitivity(value)
+        self._detector.set_sensitivity(value)
+        if self.sensitivity_value_label.text() != str(value):
+            self.sensitivity_value_label.setText(str(value))
+        percent = area_threshold_percent(value)
+        self.sensitivity_slider.setToolTip(
+            f"Чувствительность детектора движения: {value} из 100.\n"
+            f"Срабатывание, когда между соседними кадрами меняется не менее {percent:.2f}% кадра.\n"
+            "Чем выше чувствительность, тем меньшие изменения замечает детектор."
+        )
+        self._update_motion_status()
+
+    # --- детектор движения --------------------------------------------------
+    def _refresh_live_badge(self) -> None:
+        """Бейдж в шапке, когда поток идёт, а запись не активна."""
+        if self._rec_ui_state != "idle" or self._preview_state != "live":
+            return
+        if self._is_motion_mode():
+            if self._motion_active:
+                self._set_badge("motion", "● ДВИЖЕНИЕ")
+            else:
+                self._set_badge("live", "ОЖИДАНИЕ ДВИЖЕНИЯ")
+        else:
+            self._set_badge("live", "В ЭФИРЕ")
+
+    def _set_motion_status(self, text: str, kind: str = "muted") -> None:
+        if text == self._motion_status_text:
+            return
+        self._motion_status_text = text
+        color = REC_STATUS_COLORS.get(kind, REC_STATUS_COLORS["muted"])
+        self.motion_status_label.setText(text)
+        self.motion_status_label.setStyleSheet(f"color: {color}; font-size: 8.5pt;")
+
+    def _update_motion_status(self, remaining: float | None = None) -> None:
+        if self._preview_state != "live" and self._rec_ui_state == "idle":
+            self._set_motion_status("Движение: —")
+            return
+        if self._motion_active:
+            text = f"Движение: ОБНАРУЖЕНО ({self._motion_fraction * 100:.1f}% кадра)"
+            kind = "warn"
+        else:
+            text = "Движение: нет"
+            kind = "muted"
+        if self._motion_session and self._rec_ui_state in ("starting", "recording", "reconnecting"):
+            if remaining is None:
+                remaining = max(0.0, self._motion_deadline - time.monotonic())
+            text += f" · до остановки {int(math.ceil(remaining))} с"
+            kind = "warn"
+        elif self._is_motion_mode() and self._rec_ui_state == "idle" and self._preview_state == "live":
+            text += " · ожидание движения"
+        self._set_motion_status(text, kind)
+
+    def _reset_motion_state(self) -> None:
+        """Сбросить индикацию движения (при отключении, обрыве потока, смене потока)."""
+        self._motion_active = False
+        self._motion_fraction = 0.0
+        self._detector.reset()
+        self.video.set_motion(False)
+        self._update_motion_status()
+
+    def _on_motion(self, active: bool, fraction: float) -> None:
+        if self.sender() is not self._preview:
+            return
+        now = time.monotonic()
+        self._motion_fraction = float(fraction)
+        changed = active != self._motion_active
+        if active:
+            self._motion_active = True
+            if self._is_motion_mode():
+                self._motion_trigger(now)
+        elif changed:
+            self._motion_active = False
+        if changed:
+            self.video.set_motion(active)
+            if active:
+                self._log(
+                    f"Движение обнаружено (изменилось {self._motion_fraction * 100:.1f}% кадра)."
+                )
+            else:
+                self._log("Движение прекратилось.")
+            self._refresh_live_badge()
+            self._update_motion_status()
+        elif active and self._motion_session:
+            self._update_motion_status()
+
+    def _motion_trigger(self, now: float) -> None:
+        """Реакция на движение в режиме «По движению»: запуск или продление записи."""
+        if not self._is_motion_mode():
+            return
+        hold = float(self.hold_spin.value())
+        if self._rec_ui_state == "idle":
+            if self._preview_state != "live" or now < self._motion_retry_after:
+                return
+            if not self._start_recording(auto=True):
+                # Настройки/папка/диск не дали начать запись — не повторяем попытку каждые полкадра.
+                self._motion_retry_after = now + 5.0
+            return
+        if self._motion_session and self._rec_ui_state in ("starting", "recording", "reconnecting"):
+            self._motion_deadline = now + hold
+
+    def _on_motion_tick(self) -> None:
+        if self._motion_session and self._rec_ui_state == "starting":
+            # ffmpeg ещё подключается к камере — запись фактически не началась,
+            # поэтому паузу после движения пока не отсчитываем.
+            self._update_motion_status(float(self.hold_spin.value()))
+        elif self._motion_session and self._rec_ui_state in ("recording", "reconnecting"):
+            remaining = self._motion_deadline - time.monotonic()
+            if remaining <= 0:
+                self._auto_stop_reason = "движение прекратилось — запись остановлена"
+                self._log("Запись остановлена автоматически: " + self._auto_stop_reason)
+                self._stop_recording(auto=True)
+            else:
+                self._update_motion_status(remaining)
+        elif self._rec_ui_state == "idle":
+            self._update_motion_status()
 
     # =====================================================================
     # Папка и проводник

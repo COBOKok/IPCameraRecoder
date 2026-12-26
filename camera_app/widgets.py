@@ -26,6 +26,7 @@ class VideoWidget(QWidget):
         self._overlay = ""          # "" | "connecting" | "reconnecting"
         self._recording = False
         self._rec_elapsed = 0.0
+        self._motion = False
         self._title = "Поток не открыт"
         self._hint = "Нажмите «Подключиться»"
         self.setMinimumSize(480, 270)
@@ -54,6 +55,11 @@ class VideoWidget(QWidget):
             self._rec_elapsed = elapsed
             changed = True
         if changed:
+            self.update()
+
+    def set_motion(self, motion: bool) -> None:
+        if self._motion != motion:
+            self._motion = motion
             self.update()
 
     def set_placeholder(self, title: str, hint: str = "") -> None:
@@ -138,12 +144,25 @@ class VideoWidget(QWidget):
             self._draw_placeholder(painter, rect)
 
         # Индикаторы поверх видео
+        has_top_left = True
         if self._overlay == "reconnecting":
             self._draw_pill(painter, "ПЕРЕПОДКЛЮЧЕНИЕ", "#78350f", "#fde68a", 12.0, 12.0)
         elif self._overlay == "connecting":
             self._draw_pill(painter, "ПОДКЛЮЧЕНИЕ…", "#78350f", "#fde68a", 12.0, 12.0)
         elif self._live:
             self._draw_pill(painter, "● LIVE", "#064e3b", "#6ee7b7", 12.0, 12.0)
+        else:
+            has_top_left = False
+
+        if self._motion:
+            self._draw_pill(
+                painter,
+                "ДВИЖЕНИЕ",
+                "#78350f",
+                "#fde68a",
+                12.0,
+                44.0 if has_top_left else 12.0,
+            )
 
         if self._recording:
             self._draw_pill(

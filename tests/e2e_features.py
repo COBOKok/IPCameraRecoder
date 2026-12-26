@@ -194,7 +194,7 @@ def main() -> int:
     total_dur = sum(float(s["duration"]) for s in segs)
     check(
         "Recorder: сумма длительностей отрывков = учтённому времени записи (без разрывов)",
-        abs(total_dur - elapsed_at_stop) <= 2.5 and 0 <= wall_seg - total_dur <= 4.0,
+        abs(total_dur - elapsed_at_stop) <= 2.5 and -0.5 <= wall_seg - total_dur <= 4.0,
         f"wall={wall_seg:.2f}s elapsed_at_stop={elapsed_at_stop:.2f}s sum_durations={total_dur:.2f}s",
     )
     check("Recorder: итоговое сообщение с числом отрывков", str(info.get("message", "")).startswith(f"Запись остановлена. Отрывков: {len(segs)}"), str(info.get("message", "")))

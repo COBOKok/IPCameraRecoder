@@ -1,7 +1,8 @@
 """Непрерывная запись RTSP-потока в MP4-отрывки через ffmpeg.
 
-Один процесс ffmpeg пишет поток без перекодирования видео и сам режет его
-на отрывки заданной длины (-f segment). Запись идёт, пока не вызван stop().
+Один процесс ffmpeg пишет поток и сам режет его на отрывки заданной длины
+(-f segment). Видео либо копируется как есть (copy), либо перекодируется в
+H.264 / H.265 с уменьшенным размером файла. Запись идёт, пока не вызван stop().
 """
 from __future__ import annotations
 
@@ -11,6 +12,12 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
+from .config import (
+    DEFAULT_VIDEO_CODEC,
+    DEFAULT_VIDEO_QUALITY,
+    VIDEO_CODECS,
+    VIDEO_QUALITIES,
+)
 from .rtsp import friendly_rtsp_error
 from .util import format_hms, format_size, mp4_duration
 
@@ -19,12 +26,68 @@ _RETRY_DELAY_MS = 1500
 _SCAN_INTERVAL_MS = 350
 _KILL_TIMEOUT_MS = 8000
 
+# CRF для перекодирования: чем больше число, тем сильнее сжатие и меньше файл.
+# Для 1280×720 / 12 кадр/с: H.264 — ~3,9 / 2,4 / 1,3 МБ/мин, H.265 — ~2,9 / 1,7 / 1,0 МБ/мин
+# (без перекодирования — ~6,7 МБ/мин).
+_CRF = {
+    "h264": {"high": 25, "medium": 28, "low": 31},
+    "h265": {"high": 27, "medium": 30, "low": 33},
+}
+
+
+def normalize_codec(codec: str | None) -> str:
+    text = str(codec or "").strip().lower()
+    return text if text in VIDEO_CODECS else DEFAULT_VIDEO_CODEC
+
+
+def normalize_quality(quality: str | None) -> str:
+    text = str(quality or "").strip().lower()
+    return text if text in VIDEO_QUALITIES else DEFAULT_VIDEO_QUALITY
+
+
+def video_encoder_args(codec: str, quality: str, segment_sec: float) -> list[str]:
+    """Параметры кодирования видео для ffmpeg.
+
+    * copy — видео копируется из потока без перекодирования;
+    * h264 — libx264, очень быстрый пресет, CRF по качеству, yuv420p для совместимости;
+    * h265 — libx265 (HEVC), тег hvc1 для плееров Windows/Apple.
+    При перекодировании ключевые кадры принудительно ставятся раз в segment_sec секунд:
+    по ним ffmpeg режет отрывки нужной длины (иначе разрез попадёт на случайный keyframe).
+    """
+    codec = normalize_codec(codec)
+    quality = normalize_quality(quality)
+    if codec == "copy":
+        return ["-c:v", "copy"]
+    crf = _CRF[codec][quality]
+    key_interval = max(1, int(round(float(segment_sec))))
+    key_frames = ["-force_key_frames", f"expr:gte(t,n_forced*{key_interval})"]
+    if codec == "h264":
+        return [
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", str(crf),
+            "-pix_fmt", "yuv420p",
+            "-sc_threshold", "0",
+            *key_frames,
+        ]
+    return [
+        "-c:v", "libx265",
+        "-preset", "veryfast",
+        "-crf", str(crf),
+        "-pix_fmt", "yuv420p",
+        "-tag:v", "hvc1",
+        "-x265-params", "log-level=error:scenecut=0",
+        *key_frames,
+    ]
+
 
 class Recorder(QObject):
     """
     Сессия непрерывной записи отрывками.
 
-    * Видео H.264 копируется как есть (-c:v copy) — без потери качества и нагрузки на CPU.
+    * Видео либо копируется как есть (-c:v copy, без потери качества и нагрузки на CPU),
+      либо перекодируется в H.264 (libx264) или H.265 (libx265) с выбранным качеством —
+      файлы получаются в 2–4 раза меньше.
     * Звук G.711 (pcm_alaw) перекодируется в AAC — иначе MP4 его не примет.
     * Отрывки: ffmpeg -f segment -segment_time N ... <префикс>_%03d.mp4. Разрез идёт
       по ключевому кадру, поэтому отрывок может быть на доли секунды длиннее N.
@@ -59,6 +122,8 @@ class Recorder(QObject):
         self._prefix: Path | None = None
         self._url = ""
         self._segment_sec = 0.0
+        self._codec = DEFAULT_VIDEO_CODEC
+        self._quality = DEFAULT_VIDEO_QUALITY
         self._elapsed = 0.0          # всего записано в сессии (сумма по процессам)
         self._base_elapsed = 0.0     # записано предыдущими процессами сессии
         self._proc_elapsed = 0.0     # out_time текущего процесса ffmpeg
@@ -124,10 +189,18 @@ class Recorder(QObject):
         return Path(f"{self._prefix}_{index:03d}.mp4")
 
     # --- запуск / остановка ------------------------------------------------
-    def start(self, url: str, prefix: str | Path, segment_sec: float) -> bool:
-        """Начать сессию непрерывной записи отрывками по segment_sec секунд.
+    def start(
+        self,
+        url: str,
+        prefix: str | Path,
+        segment_sec: float,
+        codec: str = DEFAULT_VIDEO_CODEC,
+        quality: str = DEFAULT_VIDEO_QUALITY,
+    ) -> bool:
+        """Начать сессию записи отрывками по segment_sec секунд.
 
         prefix — путь без суффикса: файлы будут <prefix>_001.mp4, <prefix>_002.mp4, ...
+        codec — "copy" (без перекодирования), "h264" или "h265"; quality — "high" | "medium" | "low".
         """
         if self.is_busy:
             return False
@@ -155,6 +228,8 @@ class Recorder(QObject):
         self._url = url
         self._prefix = prefix
         self._segment_sec = segment_sec
+        self._codec = normalize_codec(codec)
+        self._quality = normalize_quality(quality)
         self._elapsed = 0.0
         self._base_elapsed = 0.0
         self._proc_elapsed = 0.0
@@ -181,6 +256,13 @@ class Recorder(QObject):
         self._stderr_buf = ""
         self._stderr_tail = []
         self._failure = ""
+        args = self._build_args(start_index)
+        self._proc.start(self.ffmpeg or "", args)
+        return True
+
+    def _build_args(self, start_index: int) -> list[str]:
+        """Аргументы командной строки ffmpeg для запуска записи с номера start_index."""
+        assert self._prefix is not None
         args = [
             "-hide_banner",
             "-loglevel", "warning",
@@ -190,11 +272,19 @@ class Recorder(QObject):
             "-i", self._url,
             "-map", "0:v:0",
             "-map", "0:a:0?",
-            "-c:v", "copy",
+        ]
+        args += video_encoder_args(self._codec, self._quality, self._segment_sec)
+        args += [
             "-c:a", "aac",
             "-b:a", "32k",
             "-f", "segment",
             "-segment_time", str(int(round(self._segment_sec))),
+        ]
+        if self._codec != "copy":
+            # При перекодировании keyframe стоит ровно на границе отрывка (с точностью до кадра);
+            # delta в 1 с позволяет разрезу сработать на этом keyframe, а не на следующем.
+            args += ["-segment_time_delta", "1.0"]
+        args += [
             "-segment_start_number", str(start_index),
             "-reset_timestamps", "1",
             "-segment_format", "mp4",
@@ -203,8 +293,7 @@ class Recorder(QObject):
             "-nostats",
             f"{self._prefix}_%03d.mp4",
         ]
-        self._proc.start(self.ffmpeg or "", args)
-        return True
+        return args
 
     def stop(self) -> None:
         """Остановить сессию: текущий отрывок дописывается и сохраняется."""
@@ -305,6 +394,7 @@ class Recorder(QObject):
             if "Timestamps are unset in a packet" not in line
             and "Guessed Channel Layout" not in line
             and "deprecated and will stop working" not in line
+            and "deprecated pixel format" not in line
         ]
         if not meaningful:
             return ""
@@ -508,5 +598,7 @@ class Recorder(QObject):
             "count": count,
             "total_size": total_size,
             "total_duration": total_duration,
+            "codec": self._codec,
+            "quality": self._quality,
             "error": error_detail,
         }

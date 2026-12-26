@@ -12,6 +12,7 @@ import cv2  # noqa: E402
 from PySide6.QtCore import QThread, Signal  # noqa: E402
 from PySide6.QtGui import QImage  # noqa: E402
 
+from .motion import MotionDetector  # noqa: E402
 from .rtsp import tcp_check  # noqa: E402
 
 MAX_OPEN_ATTEMPTS = 3  # сколько раз пробуем открыть поток до первого успеха
@@ -23,12 +24,14 @@ class PreviewWorker(QThread):
     frame_ready = Signal(QImage)
     opened = Signal(int, int)          # ширина, высота
     info = Signal(int, int, float)     # ширина, высота, кадров/с
+    motion = Signal(bool, float)       # движение обнаружено, доля изменившихся пикселей (0..1)
     problem = Signal(str)              # текст проблемы для журнала
     state_changed = Signal(str)        # connecting | live | reconnecting | failed | stopped
 
-    def __init__(self, url: str, parent=None) -> None:
+    def __init__(self, url: str, parent=None, detector: MotionDetector | None = None) -> None:
         super().__init__(parent)
         self.url = url
+        self._detector = detector
         self._stop_evt = threading.Event()
         self._cap: cv2.VideoCapture | None = None
 
@@ -89,6 +92,9 @@ class PreviewWorker(QThread):
             if not ever_opened:
                 ever_opened = True
                 attempt = 0
+            if self._detector is not None:
+                # Новое подключение: первый кадр — только образец для сравнения, без тревоги.
+                self._detector.reset()
             height, width = frame.shape[:2]
             self.opened.emit(width, height)
             self.state_changed.emit("live")
@@ -126,6 +132,10 @@ class PreviewWorker(QThread):
                 else:
                     frames += 1
 
+                if self._detector is not None:
+                    moving, fraction = self._detector.process(frame)
+                    self.motion.emit(moving, fraction)
+
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 image = QImage(
                     rgb.data,
@@ -143,4 +153,7 @@ class PreviewWorker(QThread):
             self.problem.emit("Поток прерван. Переподключение…")
             self._wait(1.5)
 
+        if self._detector is not None:
+            self._detector.reset()
+            self.motion.emit(False, 0.0)
         self.state_changed.emit("stopped")

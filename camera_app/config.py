@@ -19,6 +19,22 @@ DEFAULT_DURATION_MIN = 1
 MIN_DURATION_MIN = 1
 MAX_DURATION_MIN = 10
 
+# Кодек видео при записи: copy — без перекодирования, h264 / h265 — перекодирование ffmpeg.
+DEFAULT_VIDEO_CODEC = "copy"
+VIDEO_CODECS = ("copy", "h264", "h265")
+DEFAULT_VIDEO_QUALITY = "medium"
+VIDEO_QUALITIES = ("high", "medium", "low")
+
+# Режим записи: continuous — непрерывно, motion — запуск по детектору движения.
+DEFAULT_RECORD_MODE = "continuous"
+RECORD_MODES = ("continuous", "motion")
+DEFAULT_MOTION_SENSITIVITY = 50
+MIN_MOTION_SENSITIVITY = 1
+MAX_MOTION_SENSITIVITY = 100
+DEFAULT_MOTION_HOLD_SEC = 10
+MIN_MOTION_HOLD_SEC = 3
+MAX_MOTION_HOLD_SEC = 120
+
 
 def app_data_dir() -> Path:
     base = os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME")
@@ -91,6 +107,11 @@ class AppConfig:
     url: str = ""
     folder: str = ""
     duration_min: int = DEFAULT_DURATION_MIN
+    video_codec: str = DEFAULT_VIDEO_CODEC
+    video_quality: str = DEFAULT_VIDEO_QUALITY
+    record_mode: str = DEFAULT_RECORD_MODE
+    motion_sensitivity: int = DEFAULT_MOTION_SENSITIVITY
+    motion_hold_sec: int = DEFAULT_MOTION_HOLD_SEC
 
     def __post_init__(self) -> None:
         if not self.folder:
@@ -103,6 +124,11 @@ def _coerce_int(value, default: int, lo: int, hi: int) -> int:
     except (TypeError, ValueError):
         return default
     return max(lo, min(hi, number))
+
+
+def _coerce_choice(value, allowed: tuple[str, ...], default: str) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in allowed else default
 
 
 def load_config(path: Path | None = None) -> AppConfig:
@@ -131,6 +157,23 @@ def load_config(path: Path | None = None) -> AppConfig:
     cfg.duration_min = _coerce_int(
         data.get("duration_min"), DEFAULT_DURATION_MIN, MIN_DURATION_MIN, MAX_DURATION_MIN
     )
+    cfg.video_codec = _coerce_choice(data.get("video_codec"), VIDEO_CODECS, DEFAULT_VIDEO_CODEC)
+    cfg.video_quality = _coerce_choice(
+        data.get("video_quality"), VIDEO_QUALITIES, DEFAULT_VIDEO_QUALITY
+    )
+    cfg.record_mode = _coerce_choice(data.get("record_mode"), RECORD_MODES, DEFAULT_RECORD_MODE)
+    cfg.motion_sensitivity = _coerce_int(
+        data.get("motion_sensitivity"),
+        DEFAULT_MOTION_SENSITIVITY,
+        MIN_MOTION_SENSITIVITY,
+        MAX_MOTION_SENSITIVITY,
+    )
+    cfg.motion_hold_sec = _coerce_int(
+        data.get("motion_hold_sec"),
+        DEFAULT_MOTION_HOLD_SEC,
+        MIN_MOTION_HOLD_SEC,
+        MAX_MOTION_HOLD_SEC,
+    )
     return cfg
 
 
@@ -141,6 +184,15 @@ def save_config(cfg: AppConfig, path: Path | None = None) -> None:
         data["password"] = ""
     data["duration_min"] = max(MIN_DURATION_MIN, min(MAX_DURATION_MIN, int(cfg.duration_min)))
     data["rtsp_port"] = max(1, min(65535, int(cfg.rtsp_port)))
+    data["video_codec"] = _coerce_choice(cfg.video_codec, VIDEO_CODECS, DEFAULT_VIDEO_CODEC)
+    data["video_quality"] = _coerce_choice(cfg.video_quality, VIDEO_QUALITIES, DEFAULT_VIDEO_QUALITY)
+    data["record_mode"] = _coerce_choice(cfg.record_mode, RECORD_MODES, DEFAULT_RECORD_MODE)
+    data["motion_sensitivity"] = max(
+        MIN_MOTION_SENSITIVITY, min(MAX_MOTION_SENSITIVITY, int(cfg.motion_sensitivity))
+    )
+    data["motion_hold_sec"] = max(
+        MIN_MOTION_HOLD_SEC, min(MAX_MOTION_HOLD_SEC, int(cfg.motion_hold_sec))
+    )
     try:
         file.parent.mkdir(parents=True, exist_ok=True)
         tmp = file.with_suffix(file.suffix + ".tmp")

@@ -69,6 +69,10 @@ QLabel#badge[state="recording"] {
     background: #4c1010;
     color: #f87171;
 }
+QLabel#badge[state="motion"] {
+    background: #78350f;
+    color: #fde68a;
+}
 QLabel#badge[state="error"] {
     background: #4c1010;
     color: #fca5a5;
@@ -150,6 +154,43 @@ QSpinBox::up-arrow:disabled, QSpinBox::up-arrow:off {
 }
 QSpinBox::down-arrow:disabled, QSpinBox::down-arrow:off {
     image: url(__ARROW_DOWN__);
+}
+
+QSlider::groove:horizontal {
+    height: 5px;
+    background: #0b1322;
+    border: 1px solid #263550;
+    border-radius: 3px;
+}
+QSlider::sub-page:horizontal {
+    background: #2563eb;
+    border: 1px solid #2563eb;
+    border-radius: 3px;
+}
+QSlider::add-page:horizontal {
+    background: #0b1322;
+    border: 1px solid #263550;
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    background: #e5e7eb;
+    border: 1px solid #93c5fd;
+    width: 12px;
+    height: 12px;
+    margin: -6px 0;
+    border-radius: 8px;
+}
+QSlider::handle:horizontal:hover {
+    background: #ffffff;
+    border-color: #60a5fa;
+}
+QSlider::handle:horizontal:disabled {
+    background: #64748b;
+    border-color: #334155;
+}
+QSlider::sub-page:horizontal:disabled {
+    background: #1e3a5f;
+    border-color: #1e3a5f;
 }
 
 QCheckBox {

@@ -1,0 +1,16 @@
+# Сборка и большие бинарные файлы (собираются локально: build_exe.bat, tools/prepare_ffmpeg.py)
+build/
+dist/
+ffmpeg/*.exe
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Временные файлы тестов и smoke-проверок
+_*
+report.json
+*.log

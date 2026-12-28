@@ -716,6 +716,22 @@ class CameraController(QObject):
     def _on_rec_state(self, state: str) -> None:
         if state == "reconnecting" and self._rec_ui_state in ("starting", "recording"):
             self._rec_ui_state = "reconnecting"
+            detail = self.recorder.last_problem or "причина не указана"
+            if not self._recording_logged and self.recorder.last_problem_is_output:
+                # ffmpeg не смог открыть выходной файл. Предпросмотр тут не виноват:
+                # не трогаем его, а останавливаем бесконечные перезапуски и
+                # показываем настоящую причину вместо «Nothing was written…».
+                self._log(
+                    f"Запись не может открыть файл в папке «{self.folder}»: {detail}"
+                )
+                self._set_rec_status(
+                    f"Ошибка записи файла: {detail}. Выберите другую папку в настройках камеры.",
+                    "error",
+                )
+                self._set_badge("error", "ОШИБКА ЗАПИСИ")
+                QTimer.singleShot(0, lambda: self._stop_recording(auto=True))
+                self._emit_state()
+                return
             if (
                 not self._recording_logged
                 and not self._preview_paused_for_recording
@@ -724,7 +740,6 @@ class CameraController(QObject):
                 # Камера могла не принять второе подключение: открытый
                 # предпросмотр занимает клиентский слот. Освобождаем его и
                 # даём ffmpeg переподключиться; после записи просмотр вернётся.
-                detail = self.recorder.last_problem or "причина не указана"
                 self._log(
                     f"Запись не смогла подключиться к потоку ({detail}). "
                     "Приостанавливаю предпросмотр этой камеры, чтобы освободить подключение, "
@@ -989,7 +1004,11 @@ class CameraController(QObject):
     def _on_motion_tick(self) -> None:
         if self._motion_session and self._rec_ui_state == "starting":
             self._update_motion_status(float(self.cfg.motion_hold_sec))
-        elif self._motion_session and self._rec_ui_state in ("recording", "reconnecting"):
+        elif (
+            self._motion_session
+            and self._rec_ui_state in ("recording", "reconnecting")
+            and self._recording_logged
+        ):
             remaining = self._motion_deadline - time.monotonic()
             if remaining <= 0:
                 self._auto_stop_reason = "движение прекратилось — запись остановлена"
@@ -997,6 +1016,10 @@ class CameraController(QObject):
                 self._stop_recording(auto=True)
             else:
                 self._update_motion_status(remaining)
+        elif self._motion_session and self._rec_ui_state in ("starting", "reconnecting"):
+            # Запись ещё ни разу не получила кадры (например, освобождаем
+            # подключение камеры) — пауза после движения пока не отсчитывается.
+            self._update_motion_status(float(self.cfg.motion_hold_sec))
         elif self._rec_ui_state == "idle":
             self._update_motion_status()
 

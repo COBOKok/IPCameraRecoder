@@ -18,13 +18,20 @@ from .config import (
     VIDEO_CODECS,
     VIDEO_QUALITIES,
 )
-from .rtsp import friendly_rtsp_error
+from .rtsp import friendly_rtsp_error, mask_url
 from .util import format_hms, format_size, mp4_duration
 
 _PREFIX_RE = re.compile(r"^\[[^\]]*@\s*0x[0-9a-fA-F]+\]\s*")
 _RETRY_DELAY_MS = 1500
 _SCAN_INTERVAL_MS = 350
 _KILL_TIMEOUT_MS = 8000
+_OUTPUT_ERROR_MARKERS = (
+    "failed to open segment",
+    "could not write header",
+    "error opening output",
+    "failed to open output",
+    "error opening output files",
+)
 
 # CRF для перекодирования: чем больше число, тем сильнее сжатие и меньше файл.
 # Для 1280×720 / 12 кадр/с: H.264 — ~3,9 / 2,4 / 1,3 МБ/мин, H.265 — ~2,9 / 1,7 / 1,0 МБ/мин
@@ -139,6 +146,7 @@ class Recorder(QObject):
         self._failure = ""
         self._last_error = ""
         self._last_problem = ""
+        self._last_problem_is_output = False
         self._restart_delay_ms = _RETRY_DELAY_MS
 
         self._kill_timer = QTimer(self)
@@ -187,6 +195,11 @@ class Recorder(QObject):
         self._restart_delay_ms = max(500, int(delay_ms))
 
     @property
+    def last_problem_is_output(self) -> bool:
+        """Последняя ошибка связана с открытием/записью выходного файла."""
+        return self._last_problem_is_output
+
+    @property
     def saved_segments(self) -> list[dict]:
         return [self._saved[k] for k in sorted(self._saved)]
 
@@ -228,6 +241,21 @@ class Recorder(QObject):
         except OSError as exc:
             self._fail_immediately(f"не удалось создать папку: {exc}")
             return False
+        # Проверяем запись в папку до запуска ffmpeg: иначе при закрытой на запись
+        # папке процесс стартует, не может открыть выходной файл и бесконечно
+        # перезапускается с неинформативным «Nothing was written into output file».
+        probe = prefix.parent / f".multicam_write_test_{time.time_ns()}.tmp"
+        try:
+            with probe.open("wb") as handle:
+                handle.write(b"test")
+        except OSError as exc:
+            self._fail_immediately(f"нет прав на запись в папку {prefix.parent}: {exc}")
+            return False
+        finally:
+            try:
+                probe.unlink()
+            except OSError:
+                pass
         # Убираем старые файлы с тем же префиксом, чтобы не перепутать их с новыми.
         for old in prefix.parent.glob(f"{prefix.name}_[0-9][0-9][0-9].mp4"):
             try:
@@ -255,6 +283,7 @@ class Recorder(QObject):
         self._failure = ""
         self._last_error = ""
         self._last_problem = ""
+        self._last_problem_is_output = False
         self._restart_delay_ms = _RETRY_DELAY_MS
         self._set_state("starting")
         self._scan_timer.start()
@@ -411,12 +440,34 @@ class Recorder(QObject):
         ]
         if not meaningful:
             return ""
-        raw = "\n".join(meaningful)
+        error_words = (
+            "failed",
+            "could not",
+            "cannot",
+            "can't",
+            "error",
+            "no such file",
+            "permission denied",
+            "access is denied",
+            "no space",
+            "read-only",
+            "invalid argument",
+            "unknown encoder",
+            "unable to",
+            "not found",
+        )
+        priority = [
+            line
+            for line in meaningful
+            if any(word in line.lower() for word in error_words)
+        ]
+        selected = priority[:3] if priority else meaningful[-3:]
+        raw = "\n".join(selected)
         friendly = friendly_rtsp_error(raw)
         if friendly:
             return friendly
-        last = _PREFIX_RE.sub("", meaningful[-1]).strip()
-        return last[:240]
+        cleaned = "\n".join(_PREFIX_RE.sub("", line).strip() for line in selected)
+        return mask_url(cleaned)[:500]
 
     # --- отрывки -----------------------------------------------------------
     def _list_segment_files(self) -> dict[int, Path]:
@@ -521,6 +572,8 @@ class Recorder(QObject):
         # Процесс завершился сам, хотя пользователь не останавливал запись:
         # переподключаемся и продолжаем сессию со следующим номером отрывка.
         detail = self._failure or self._last_error_detail() or f"ffmpeg завершился с кодом {exit_code}"
+        stderr_text = "\n".join(self._stderr_tail).lower()
+        self._last_problem_is_output = any(marker in stderr_text for marker in _OUTPUT_ERROR_MARKERS)
         self._last_problem = detail
         self._set_state("reconnecting")
         delay_text = f"{self._restart_delay_ms / 1000:.1f}".replace(".", ",").rstrip("0").rstrip(",")

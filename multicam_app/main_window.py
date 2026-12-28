@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import __version__
 from .aux_windows import CameraFullscreenWindow, LogDialog
 from .camera_card import CameraCard
 from .camera_controller import CameraController
@@ -96,7 +97,9 @@ class MainWindow(QMainWindow):
             if self.ffmpeg
             else "ffmpeg НЕ НАЙДЕН — запись и поиск потоков недоступны"
         )
-        self._log(f"MultiCamRecorder запущен. Камер: {len(self._camera_ids)}. {ffmpeg_text}")
+        self._log(
+            f"MultiCamRecorder {__version__} запущен. Камер: {len(self._camera_ids)}. {ffmpeg_text}"
+        )
         if not self.ffmpeg:
             self._log("ffmpeg.exe не найден — запись и поиск потоков недоступны.")
 

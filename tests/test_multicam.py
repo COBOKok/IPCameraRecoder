@@ -43,6 +43,7 @@ from multicam_app.ftp_client import (  # noqa: E402
     upload_file,
 )
 from multicam_app.ftp_queue import FtpUploadManager  # noqa: E402
+from multicam_app.recorder import Recorder  # noqa: E402
 
 
 class WorkspaceTemp:
@@ -542,5 +543,29 @@ class FtpQueueTests(unittest.TestCase):
             self.assertIn("ошибок: 0", manager.status_text)
         finally:
             manager.shutdown()
+
+
+class RecorderDiagnosticsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        get_app()
+
+    def test_real_output_error_is_not_masked_by_nothing_written(self) -> None:
+        recorder = Recorder(None)
+        recorder._stderr_tail = [
+            "[segment @ 0x1] Failed to open segment 'C:/video/out_000.mp4': No such file or directory",
+            "[out#0/segment @ 0x2] Could not write header (incorrect codec parameters ?): No such file or directory",
+            "[out#0/segment @ 0x3] Nothing was written into output file, because at least one of its streams received no packets.",
+        ]
+        detail = recorder._last_error_detail()
+        self.assertIn("Failed to open segment", detail)
+        self.assertNotIn("Nothing was written", detail)
+
+    def test_rtsp_error_is_still_recognized(self) -> None:
+        recorder = Recorder(None)
+        recorder._stderr_tail = [
+            "[rtsp @ 0x1] method DESCRIBE failed: 401 Unauthorized",
+            "[out#0/segment @ 0x2] Nothing was written into output file, because at least one of its streams received no packets.",
+        ]
+        self.assertIn("логин или пароль", recorder._last_error_detail())
 if __name__ == "__main__":
     unittest.main()

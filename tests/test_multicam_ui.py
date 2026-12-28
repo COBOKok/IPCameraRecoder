@@ -218,6 +218,41 @@ class ControllerTests(unittest.TestCase):
         fake.stop.assert_called_once()
         fake.deleteLater.assert_called_once()
 
+    def test_output_file_error_does_not_pause_preview(self) -> None:
+        controller = self.make(1)
+        fake = Mock()
+        controller._preview = fake
+        controller._preview_state = "live"
+        controller._rec_ui_state = "recording"
+        controller._recording_logged = False
+        controller.recorder._last_problem = (
+            "Failed to open segment 'C:/video/out_000.mp4': Permission denied"
+        )
+        controller.recorder._last_problem_is_output = True
+        controller._on_rec_state("reconnecting")
+        self.assertFalse(controller._preview_paused_for_recording)
+        self.assertIs(controller._preview, fake)
+        self.assertEqual(controller.preview_state, "live")
+        self.assertIn("Ошибка записи файла", controller.rec_status_text)
+        self.assertEqual(controller.badge_state, "error")
+        fake.stop.assert_not_called()
+        controller._rec_ui_state = "idle"
+        controller._preview = None
+
+    def test_motion_pause_is_not_counted_before_recording_starts(self) -> None:
+        controller = self.make(1)
+        controller.set_record_mode("motion")
+        controller._motion_session = True
+        controller._rec_ui_state = "reconnecting"
+        controller._recording_logged = False
+        controller._motion_deadline = time.monotonic() - 100.0
+        controller._stop_recording = Mock()
+        controller._on_motion_tick()
+        controller._stop_recording.assert_not_called()
+        controller._recording_logged = True
+        controller._on_motion_tick()
+        controller._stop_recording.assert_called_once_with(auto=True)
+
 
 class UiTests(unittest.TestCase):
     def setUp(self) -> None:

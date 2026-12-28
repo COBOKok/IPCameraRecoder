@@ -138,6 +138,7 @@ class Recorder(QObject):
         self._finalized = True
         self._failure = ""
         self._last_error = ""
+        self._last_problem = ""
 
         self._kill_timer = QTimer(self)
         self._kill_timer.setSingleShot(True)
@@ -174,6 +175,11 @@ class Recorder(QObject):
         if self._prefix is None:
             return ""
         return str(self._path_for(self._current_index))
+
+    @property
+    def last_problem(self) -> str:
+        """Причина последнего обрыва/ошибки записи для журнала и диагностики."""
+        return self._last_problem
 
     @property
     def saved_segments(self) -> list[dict]:
@@ -243,6 +249,7 @@ class Recorder(QObject):
         self._finalized = False
         self._failure = ""
         self._last_error = ""
+        self._last_problem = ""
         self._set_state("starting")
         self._scan_timer.start()
         return self._launch_process(1)
@@ -508,6 +515,7 @@ class Recorder(QObject):
         # Процесс завершился сам, хотя пользователь не останавливал запись:
         # переподключаемся и продолжаем сессию со следующим номером отрывка.
         detail = self._failure or self._last_error_detail() or f"ffmpeg завершился с кодом {exit_code}"
+        self._last_problem = detail
         self._set_state("reconnecting")
         self.log.emit(f"Запись прервалась ({detail}). Переподключение через 1,5 с…")
         self._restart_timer.start(_RETRY_DELAY_MS)
@@ -527,6 +535,7 @@ class Recorder(QObject):
         """Критическая ошибка во время сессии: закрываем сессию с тем, что успели записать."""
         if self._finalized:
             return
+        self._last_problem = reason
         self._restart_timer.stop()
         self._scan_timer.stop()
         self._kill_timer.stop()
@@ -541,6 +550,7 @@ class Recorder(QObject):
 
     def _fail_immediately(self, reason: str) -> None:
         """Ошибка до запуска процесса (нет ffmpeg, нет доступа к папке и т. п.)."""
+        self._last_problem = reason
         self._kill_timer.stop()
         self._restart_timer.stop()
         self._scan_timer.stop()

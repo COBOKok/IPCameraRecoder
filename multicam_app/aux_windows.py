@@ -105,7 +105,7 @@ class CameraFullscreenWindow(QDialog):
         self.setWindowTitle(f"{c.cfg.name} — во весь экран")
         self.name_label.setText(c.cfg.name)
         state = c.preview_state
-        if state == "idle" and self._last_preview_state != "idle":
+        if state in ("idle", "paused") and self._last_preview_state != state:
             self.video.set_image(None)
         self._last_preview_state = state
         self.video.set_live(state == "live")

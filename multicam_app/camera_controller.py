@@ -77,6 +77,9 @@ class CameraController(QObject):
         self._motion_session = False
         self._motion_deadline = 0.0
         self._motion_retry_after = 0.0
+        self._preview_paused_for_recording = False
+        self._shutting_down = False
+        self._pause_fallback_logged = False
 
         self._badge_state = "idle"
         self._badge_text = "НЕ ПОДКЛЮЧЕНО"
@@ -193,7 +196,12 @@ class CameraController(QObject):
 
     @property
     def connect_button_text(self) -> str:
-        if self._preview is not None or self._preview_state != "idle":
+        if self._preview is not None or self._preview_state in (
+            "connecting",
+            "live",
+            "reconnecting",
+            "paused",
+        ):
             return "Отключиться"
         return "Подключиться"
 
@@ -649,6 +657,7 @@ class CameraController(QObject):
         self._last_problem = ""
         self._motion_session = bool(auto)
         self._motion_deadline = time.monotonic() + hold_sec if auto else 0.0
+        self._pause_fallback_logged = False
         self._set_rec_status(f"Запуск записи: {first_path.name}", "info")
         self._set_progress(
             0,
@@ -707,9 +716,79 @@ class CameraController(QObject):
     def _on_rec_state(self, state: str) -> None:
         if state == "reconnecting" and self._rec_ui_state in ("starting", "recording"):
             self._rec_ui_state = "reconnecting"
-            self._set_rec_status("Связь с камерой потеряна — переподключение записи…", "warn")
-            self._set_badge("recording", "● ЗАПИСЬ · ПЕРЕПОДКЛЮЧЕНИЕ")
+            if (
+                not self._recording_logged
+                and not self._preview_paused_for_recording
+                and self._preview is not None
+                and self._preview_state == "live"
+            ):
+                # Камера могла не принять второе подключение: открытый
+                # предпросмотр занимает клиентский слот. Освобождаем его и
+                # даём ffmpeg переподключиться; после записи просмотр вернётся.
+                detail = self.recorder.last_problem or "причина не указана"
+                self._log(
+                    f"Запись не смогла подключиться к потоку ({detail}). "
+                    "Приостанавливаю предпросмотр этой камеры, чтобы освободить подключение, "
+                    "и повторяю запись…"
+                )
+                self._pause_preview_for_recording()
+                self._set_rec_status(
+                    "Запись не смогла подключиться — предпросмотр приостановлен, "
+                    "освобождаю подключение и повторяю…",
+                    "warn",
+                )
+                self._set_badge("recording", "● ЗАПИСЬ · ПОДГОТОВКА")
+            else:
+                if (
+                    not self._recording_logged
+                    and self._preview_paused_for_recording
+                    and self.recorder.last_problem
+                    and not self._pause_fallback_logged
+                ):
+                    self._pause_fallback_logged = True
+                    self._log(
+                        "Запись не запускается даже без предпросмотра: "
+                        f"{self.recorder.last_problem}"
+                    )
+                self._set_rec_status("Связь с камерой потеряна — переподключение записи…", "warn")
+                self._set_badge("recording", "● ЗАПИСЬ · ПЕРЕПОДКЛЮЧЕНИЕ")
             self._emit_state()
+
+    def _pause_preview_for_recording(self) -> bool:
+        """Освобождает подключение предпросмотра, если камера не даёт второе."""
+        worker = self._preview
+        if worker is None or self._preview_state != "live":
+            return False
+        self._preview_paused_for_recording = True
+        self._preview = None
+        worker.stop()
+        if worker.wait(1500):
+            worker.deleteLater()
+        else:
+            self._zombies.append(worker)
+            worker.finished.connect(lambda w=worker: self._cleanup_zombie(w))
+        self._preview_state = "paused"
+        self._last_problem = ""
+        self._reset_motion_state()
+        self._set_info("Предпросмотр приостановлен")
+        self._set_placeholder(
+            "Предпросмотр приостановлен на время записи",
+            "Подключение камеры освобождено для записи; после её остановки просмотр возобновится автоматически.",
+        )
+        self._log("Предпросмотр приостановлен, чтобы освободить подключение камеры для записи.")
+        self._emit_state()
+        return True
+
+    def _resume_preview_after_recording(self) -> None:
+        """Возвращает предпросмотр после записи, если его пришлось приостановить."""
+        if not self._preview_paused_for_recording:
+            return
+        self._preview_paused_for_recording = False
+        self._preview_state = "idle"
+        if self._shutting_down or self._rec_ui_state != "idle":
+            return
+        self._log("Запись остановлена — возобновляю предпросмотр камеры.")
+        self.connect_camera()
 
     def _on_rec_progress(
         self, elapsed_total: float, segment_sec: float, index: int, segment_elapsed: float
@@ -825,6 +904,7 @@ class CameraController(QObject):
         self._auto_stop_reason = ""
         self._update_motion_status()
         self._emit_state()
+        self._resume_preview_after_recording()
 
     # =====================================================================
     # Детектор движения
@@ -935,8 +1015,13 @@ class CameraController(QObject):
             pass
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
+    def prepare_shutdown(self) -> None:
+        """Запрещает автозапуск предпросмотра при штатном закрытии программы."""
+        self._shutting_down = True
+
     def shutdown(self) -> None:
         """Останавливает фоновые потоки и ffmpeg при закрытии программы."""
+        self._shutting_down = True
         self._motion_timer.stop()
         worker = self._preview
         self._preview = None

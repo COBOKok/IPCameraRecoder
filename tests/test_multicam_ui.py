@@ -143,6 +143,65 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(second.mode_button_enabled)
         first._rec_ui_state = "idle"
 
+    def test_failed_start_pauses_preview_and_retries_recording(self) -> None:
+        controller = self.make(1)
+
+        class FakePreview:
+            def __init__(self) -> None:
+                self.stopped = False
+                self.deleted = False
+
+            def stop(self) -> None:
+                self.stopped = True
+
+            def wait(self, _timeout_ms: int) -> bool:
+                return True
+
+            def deleteLater(self) -> None:
+                self.deleted = True
+
+        fake = FakePreview()
+        logs: list[str] = []
+        controller.log.connect(logs.append)
+        controller._preview = fake
+        controller._preview_state = "live"
+        controller._rec_ui_state = "recording"
+        controller._recording_logged = False
+        controller.recorder._last_problem = "Камера отклонила второе подключение"
+
+        controller._on_rec_state("reconnecting")
+
+        self.assertEqual(controller.rec_ui_state, "reconnecting")
+        self.assertEqual(controller.preview_state, "paused")
+        self.assertIsNone(controller._preview)
+        self.assertTrue(controller._preview_paused_for_recording)
+        self.assertTrue(fake.stopped)
+        self.assertTrue(fake.deleted)
+        self.assertIn("приостановлен", controller.placeholder_title.lower())
+        self.assertIn("предпросмотр приостановлен", controller.rec_status_text.lower())
+        self.assertTrue(any("Приостанавливаю предпросмотр" in line for line in logs))
+
+        controller.connect_camera = Mock()
+        controller._on_rec_finished({"ok": False, "message": "остановлено для теста"})
+        self.assertFalse(controller._preview_paused_for_recording)
+        controller.connect_camera.assert_called_once()
+
+    def test_reconnect_after_progress_does_not_pause_preview(self) -> None:
+        controller = self.make(1)
+        fake = Mock()
+        controller._preview = fake
+        controller._preview_state = "live"
+        controller._rec_ui_state = "recording"
+        controller._recording_logged = True
+        controller._on_rec_state("reconnecting")
+        self.assertEqual(controller.rec_ui_state, "reconnecting")
+        self.assertEqual(controller.preview_state, "live")
+        self.assertIs(controller._preview, fake)
+        self.assertFalse(controller._preview_paused_for_recording)
+        self.assertIn("Связь с камерой потеряна", controller.rec_status_text)
+        fake.stop.assert_not_called()
+        controller._preview = None
+
 
 class UiTests(unittest.TestCase):
     def setUp(self) -> None:

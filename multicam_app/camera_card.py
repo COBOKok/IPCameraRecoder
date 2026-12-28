@@ -172,7 +172,7 @@ class CameraCard(QFrame):
         repolish(self.badge)
 
         state = controller.preview_state
-        if state == "idle" and self._last_preview_state != "idle":
+        if state in ("idle", "paused") and self._last_preview_state != state:
             self.video.set_image(None)
         self._last_preview_state = state
         self.video.set_live(state == "live")

@@ -542,11 +542,15 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self._closing = True
+            for controller in self._controllers.values():
+                controller.prepare_shutdown()
             for cid in busy:
                 controller = self._controllers.get(cid)
                 if controller is not None and controller.is_busy:
                     controller.recorder.stop_and_wait(8000)
         self._closing = True
+        for controller in self._controllers.values():
+            controller.prepare_shutdown()
         self._save_settings()
         if self._fullscreen is not None:
             self._close_fullscreen()

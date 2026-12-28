@@ -139,6 +139,7 @@ class Recorder(QObject):
         self._failure = ""
         self._last_error = ""
         self._last_problem = ""
+        self._restart_delay_ms = _RETRY_DELAY_MS
 
         self._kill_timer = QTimer(self)
         self._kill_timer.setSingleShot(True)
@@ -180,6 +181,10 @@ class Recorder(QObject):
     def last_problem(self) -> str:
         """Причина последнего обрыва/ошибки записи для журнала и диагностики."""
         return self._last_problem
+
+    def set_reconnect_delay(self, delay_ms: int) -> None:
+        """Задаёт паузу перед следующим перезапуском ffmpeg в текущей сессии."""
+        self._restart_delay_ms = max(500, int(delay_ms))
 
     @property
     def saved_segments(self) -> list[dict]:
@@ -250,6 +255,7 @@ class Recorder(QObject):
         self._failure = ""
         self._last_error = ""
         self._last_problem = ""
+        self._restart_delay_ms = _RETRY_DELAY_MS
         self._set_state("starting")
         self._scan_timer.start()
         return self._launch_process(1)
@@ -517,8 +523,9 @@ class Recorder(QObject):
         detail = self._failure or self._last_error_detail() or f"ffmpeg завершился с кодом {exit_code}"
         self._last_problem = detail
         self._set_state("reconnecting")
-        self.log.emit(f"Запись прервалась ({detail}). Переподключение через 1,5 с…")
-        self._restart_timer.start(_RETRY_DELAY_MS)
+        delay_text = f"{self._restart_delay_ms / 1000:.1f}".replace(".", ",").rstrip("0").rstrip(",")
+        self.log.emit(f"Запись прервалась ({detail}). Переподключение через {delay_text} с…")
+        self._restart_timer.start(self._restart_delay_ms)
 
     def _restart_after_failure(self) -> None:
         if not self._session_active or self._stopping or self._finalized:

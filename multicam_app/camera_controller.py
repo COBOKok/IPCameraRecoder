@@ -720,7 +720,6 @@ class CameraController(QObject):
                 not self._recording_logged
                 and not self._preview_paused_for_recording
                 and self._preview is not None
-                and self._preview_state == "live"
             ):
                 # Камера могла не принять второе подключение: открытый
                 # предпросмотр занимает клиентский слот. Освобождаем его и
@@ -732,6 +731,8 @@ class CameraController(QObject):
                     "и повторяю запись…"
                 )
                 self._pause_preview_for_recording()
+                # Даём камере время освободить сессию предпросмотра.
+                self.recorder.set_reconnect_delay(3000)
                 self._set_rec_status(
                     "Запись не смогла подключиться — предпросмотр приостановлен, "
                     "освобождаю подключение и повторяю…",
@@ -748,7 +749,9 @@ class CameraController(QObject):
                     self._pause_fallback_logged = True
                     self._log(
                         "Запись не запускается даже без предпросмотра: "
-                        f"{self.recorder.last_problem}"
+                        f"{self.recorder.last_problem}. "
+                        "Проверьте, не открыта ли эта камера в другом окне, телефоне или веб-интерфейсе; "
+                        "при возможности выберите дополнительный поток."
                     )
                 self._set_rec_status("Связь с камерой потеряна — переподключение записи…", "warn")
                 self._set_badge("recording", "● ЗАПИСЬ · ПЕРЕПОДКЛЮЧЕНИЕ")
@@ -757,7 +760,7 @@ class CameraController(QObject):
     def _pause_preview_for_recording(self) -> bool:
         """Освобождает подключение предпросмотра, если камера не даёт второе."""
         worker = self._preview
-        if worker is None or self._preview_state != "live":
+        if worker is None:
             return False
         self._preview_paused_for_recording = True
         self._preview = None

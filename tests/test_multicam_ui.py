@@ -202,6 +202,22 @@ class ControllerTests(unittest.TestCase):
         fake.stop.assert_not_called()
         controller._preview = None
 
+    def test_failed_start_pauses_preview_even_while_it_is_reconnecting(self) -> None:
+        controller = self.make(1)
+        fake = Mock()
+        fake.finished = Mock()
+        fake.wait.return_value = True
+        controller._preview = fake
+        controller._preview_state = "reconnecting"
+        controller._rec_ui_state = "recording"
+        controller._recording_logged = False
+        controller._on_rec_state("reconnecting")
+        self.assertTrue(controller._preview_paused_for_recording)
+        self.assertEqual(controller.preview_state, "paused")
+        self.assertIsNone(controller._preview)
+        fake.stop.assert_called_once()
+        fake.deleteLater.assert_called_once()
+
 
 class UiTests(unittest.TestCase):
     def setUp(self) -> None:

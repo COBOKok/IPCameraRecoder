@@ -241,21 +241,6 @@ class Recorder(QObject):
         except OSError as exc:
             self._fail_immediately(f"не удалось создать папку: {exc}")
             return False
-        # Проверяем запись в папку до запуска ffmpeg: иначе при закрытой на запись
-        # папке процесс стартует, не может открыть выходной файл и бесконечно
-        # перезапускается с неинформативным «Nothing was written into output file».
-        probe = prefix.parent / f".multicam_write_test_{time.time_ns()}.tmp"
-        try:
-            with probe.open("wb") as handle:
-                handle.write(b"test")
-        except OSError as exc:
-            self._fail_immediately(f"нет прав на запись в папку {prefix.parent}: {exc}")
-            return False
-        finally:
-            try:
-                probe.unlink()
-            except OSError:
-                pass
         # Убираем старые файлы с тем же префиксом, чтобы не перепутать их с новыми.
         for old in prefix.parent.glob(f"{prefix.name}_[0-9][0-9][0-9].mp4"):
             try:
